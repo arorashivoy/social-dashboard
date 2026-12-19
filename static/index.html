@@ -143,6 +143,7 @@ ol { padding-left: 20px; } ol li { margin: 5px 0; max-width: 72ch; }
 </header>
 <nav role="tablist">
   <button role="tab" data-tab="clips" aria-selected="true">Clips</button>
+  <button role="tab" data-tab="schedule" aria-selected="false">Schedule</button>
   <button role="tab" data-tab="uploaded" aria-selected="false">Uploaded</button>
   <button role="tab" data-tab="analytics" aria-selected="false">Analytics</button>
   <button role="tab" data-tab="setup" aria-selected="false">Setup</button>
@@ -153,6 +154,18 @@ ol { padding-left: 20px; } ol li { margin: 5px 0; max-width: 72ch; }
   <div class="row"><button class="btn" id="reload">Refresh the clip list</button>
     <span class="muted">Copy the clips to <code id="dir"></code></span></div>
   <div id="cliplist" style="margin-top:18px"></div>
+</main>
+
+<main id="schedule" hidden>
+  <div class="row"><button class="btn" id="splan">Preview only</button>
+    <button class="btn go" id="sall" disabled>Schedule</button><span class="muted" id="ssum"></span></div>
+  <p class="muted" id="sready"></p>
+  <p class="muted" id="srule"></p>
+  <div id="spreview"></div>
+  <h2>Queue</h2>
+  <div class="row"><button class="btn" id="sreload">Refresh the queue</button><span class="muted" id="sinfo"></span></div>
+  <div id="squeue" class="scroll"></div>
+  <p class="muted" id="sbot"></p>
 </main>
 
 <main id="uploaded" hidden>
@@ -221,7 +234,10 @@ ol { padding-left: 20px; } ol li { margin: 5px 0; max-width: 72ch; }
   <textarea id="profile" rows="6" aria-label="Channel profile"></textarea>
   <label class="f" for="privacy">Default visibility on YouTube</label>
   <select id="privacy" style="max-width:220px"><option>public</option><option>unlisted</option><option>private</option></select>
-  <div class="row" style="margin-top:10px"><button class="btn" id="profsave">Save the profile</button></div>
+  <label class="f" for="trialh">Trial check delay</label>
+  <select id="trialh" style="max-width:220px"><option value="24">24 hours after the post</option><option value="48">48 hours after the post</option></select>
+  <p class="muted">After a post, the reel bot sends the link of the best trial Reel to share to your profile. Instagram numbers can take up to 48 hours. At 24 hours some numbers can be missing. A change applies to the next post.</p>
+  <div class="row" style="margin-top:10px"><button class="btn" id="profsave">Save the settings</button></div>
   <p id="setupmsg" class="mono" role="status"></p>
 </main>
 </div>
@@ -254,6 +270,7 @@ function show(tab) {
   for (const m of document.querySelectorAll('main')) m.hidden = m.id !== tab;
   if (tab === 'analytics' && !$('#abody').childElementCount) loadAnalytics(false);
   if (tab === 'uploaded') loadHistory();
+  if (tab === 'schedule') loadSchedule();
   history.replaceState(null, '', '#' + tab);
 }
 document.querySelectorAll('nav button').forEach(b => b.onclick = () => show(b.dataset.tab));
@@ -267,7 +284,7 @@ async function loadStatus() {
   $('#igstate').textContent = status.instagram.connected ? `Connected as @${status.instagram.name} (${status.instagram.mode === 'fb' ? 'EAA token' : 'Instagram login'}).` : status.instagram.has_app ? 'The Meta app is saved. Paste the token.' : 'Not connected.';
   $('#ytstate').textContent = status.youtube.connected ? `Connected to the channel ${status.youtube.name}.`
     : status.youtube.has_client ? 'The client is saved. Select Connect YouTube.' : 'Not connected.';
-  $('#profile').value = status.profile; $('#privacy').value = status.privacy;
+  $('#profile').value = status.profile; $('#privacy').value = status.privacy; $('#trialh').value = String(status.trial_hours || 48);
 }
 
 /* ---------- clips ---------- */
@@ -293,8 +310,14 @@ function clipCard(c, i) {
   const lintBox = h('div'), log = h('div', { class: 'log', hidden: true }), bar = h('progress', { hidden: true, 'aria-label': 'Upload progress', max: 100 });
   const editor = h('div', { hidden: true });
   const sugBtn = h('button', { class: 'btn', type: 'button' }, 'Suggest 3 captions');
-  const upBtn = h('button', { class: 'btn go', type: 'button', disabled: true }, 'Upload');
+  const upBtn = h('button', { class: 'btn', type: 'button', disabled: true }, 'Post now');
+  const schBtn = h('button', { class: 'btn go', type: 'button', disabled: true }, 'Schedule');
+  const when = h('input', { type: 'datetime-local', 'aria-label': 'Slot, India time', style: 'width:auto' });
+  when.value = (sched.next_slot || '').replace(' ', 'T');
   const upHint = h('span', { class: 'muted' });
+  const pipeBox = h('div', { class: 'note pipe', role: 'status', hidden: true });
+  pipeBox.dataset.clip = c.name;
+  const prepping = !!c.pipeline && c.pipeline.status !== 'failed';       // the dashboard is preparing this clip
   const mk = (p, label) => { const cb = h('input', { type: 'checkbox' }); cb.checked = status[p].connected; cb.disabled = !status[p].connected;
     cb.onchange = gate; return [cb, h('label', {}, cb, ' ', label, status[p].connected ? '' : ' (not connected)')]; };
   const [igOn, igLab] = mk('instagram', 'Instagram Reel'), [ytOn, ytLab] = mk('youtube', 'YouTube Short');
@@ -310,8 +333,9 @@ function clipCard(c, i) {
     const picked = st.selected !== null;
     const any = igOn.checked || ytOn.checked;
     const text = (!igOn.checked || igc.value.trim()) && (!ytOn.checked || ytt.value.trim());
-    upBtn.disabled = busy || !picked || !any || !text;
-    upHint.textContent = busy ? '' : !picked ? 'Select a caption first.' : !any ? 'Connect a platform in Setup.' : !text ? 'The caption or the title is empty.' : 'One click sends the clip to the selected platforms.';
+    upBtn.disabled = schBtn.disabled = busy || !picked || !any || !text || !!c.scheduled || prepping;
+    sugBtn.disabled = prepping || busy;
+    upHint.textContent = prepping ? 'The dashboard is preparing this clip.' : c.scheduled ? 'This clip is in the schedule.' : busy ? '' : !picked ? 'Select a caption first.' : !any ? 'Connect a platform in Setup.' : !text ? 'The caption or the title is empty.' : 'Schedule uses the slot (IST). Post now sends at once.';
   }
   function showLint(l) {
     if (!l) return lintBox.replaceChildren();
@@ -365,6 +389,18 @@ function clipCard(c, i) {
     } catch (e) { bar.hidden = true; log.replaceChildren(h('span', { class: 'err' }, e.message)); }
     busy = false; gate();
   };
+  schBtn.onclick = async () => {
+    busy = true; gate(); log.hidden = false; log.textContent = 'Save the slot…';
+    const platforms = [igOn.checked && 'instagram', ytOn.checked && 'youtube'].filter(Boolean);
+    const first = { ig_caption: igc.value, yt_title: ytt.value, yt_description: ytd.value };
+    const caps = [first, ...st.options.filter((_, k) => k !== st.selected).map(o => ({ ig_caption: o.ig_caption, yt_title: o.yt_title, yt_description: o.yt_description }))].slice(0, 3);
+    try {
+      const r = await api('/api/schedule', { mode: 'one', clip: c.name, due_ist: when.value.replace('T', ' '), platforms, captions: caps, privacy: priv.value });
+      log.replaceChildren(h('div', { class: 'fin' }, `Scheduled for ${r.saved[0].due_ist} IST. The clip stays in the inbox until then.`));
+      say('The clip is scheduled.'); c.scheduled = { status: 'scheduled', due_ist: r.saved[0].due_ist }; upHint.textContent = ''; busy = false; gate(); loadClips(); return;
+    } catch (e) { log.replaceChildren(h('span', { class: 'err' }, e.message)); }
+    busy = false; gate();
+  };
   igc.oninput = () => { gate(); relint(); }; ytt.oninput = gate;
   for (const el of [note, igc, ytt, ytd]) el.onchange = saveDraft;
 
@@ -374,9 +410,11 @@ function clipCard(c, i) {
     h('label', { class: 'f' }, 'YouTube description'), ytd);
   renderOpts();
   if (st.selected !== null) { editor.hidden = false; relint(); }
+  paintPipe(pipeBox, c.pipeline);
   gate();
   const del = h('button', { class: 'btn del', type: 'button', 'aria-label': 'Delete ' + c.name + ' without an upload' }, 'Delete clip');
   const delMsg = h('span', { class: 'muted', role: 'status' });
+  if (c.scheduled || prepping) del.disabled = true;
   let armed = null;
   del.onclick = async () => {
     if (busy) { delMsg.textContent = 'Wait until the job is complete.'; return; }
@@ -395,16 +433,20 @@ function clipCard(c, i) {
   return h('article', { class: 'clip', style: `--i:${i}` },
     view,
     h('div', {},
+      c.scheduled ? h('div', { class: 'note' }, `Scheduled for ${c.scheduled.due_ist} IST (${c.scheduled.status}). The clip stays in the inbox until the job posts it. `,
+        c.scheduled.error ? h('div', { class: 'err' }, c.scheduled.error) : null,
+        c.scheduled.status === 'scheduled' ? h('button', { class: 'btn del', type: 'button', onclick: async e => { try { await api('/api/schedule/cancel', { id: c.scheduled.id }); loadClips(); } catch (er) { e.target.after(' ' + er.message); } } }, 'Cancel the schedule') : null) : null,
       h('h2', {}, c.name), c.meta_title ? h('div', { class: 'muted' }, c.meta_title) : null,
       h('div', { class: 'meta' }, `${dur(c.duration)} · ${c.width}×${c.height} · ${(c.size / 1e6).toFixed(1)} MB · ${c.vcodec || '?'}`),
+      pipeBox,
       h('ul', { class: 'checks' }, c.checks.map(k => h('li', { class: k.level }, k.text))),
       h('div', { class: 'stepno' }, '1 · Tell Claude about the clip'),
       note, h('div', { class: 'row', style: 'margin-top:8px' }, sugBtn, h('span', { class: 'muted' }, 'Claude looks at 4 frames of the clip. It does not hear the sound.')),
       h('div', { class: 'stepno' }, '2 · Select a caption'),
       h('fieldset', {}, h('legend', { style: 'position:absolute;left:-9999px' }, 'Caption options'), optBox), editor,
-      h('div', { class: 'stepno' }, '3 · Upload'),
+      h('div', { class: 'stepno' }, '3 · Schedule or post'),
       h('div', { class: 'row' }, igLab, ytLab, h('label', {}, 'YouTube visibility ', priv)),
-      h('div', { class: 'row', style: 'margin-top:12px' }, upBtn, upHint),
+      h('div', { class: 'row', style: 'margin-top:12px' }, h('label', {}, 'Slot (IST) ', when), schBtn, upBtn, upHint),
       bar, log,
       h('div', { class: 'row', style: 'margin-top:18px' }, del, h('span', { class: 'muted' }, 'Removes the file from the Pi. The clip is not uploaded.'), delMsg)));
 }
@@ -417,7 +459,7 @@ async function loadHistory() {
   const rows = data.rows, onDisk = rows.filter(r => r.exists);
   $('#usum').textContent = `${rows.length} uploaded, ${onDisk.length} raw files on the Pi (${(onDisk.reduce((t, r) => t + r.size, 0) / 1e6).toFixed(0)} MB) in ${data.dir}`;
   if (!rows.length) return box.replaceChildren(h('p', { class: 'muted' }, 'No clip is uploaded from this dashboard.'));
-  const link = (r, p) => r.results[p] ? h('a', { href: r.results[p].url, target: '_blank', rel: 'noopener' }, 'open') : r.errors[p] ? 'failed' : '–';
+  const link = (r, p) => r.results[p] ? (r.results[p].url ? h('a', { href: r.results[p].url, target: '_blank', rel: 'noopener' }, r.results[p].trial ? `open (${(r.results[p].reels || []).length} trial)` : 'open') : 'sent') : r.errors[p] ? 'failed' : '–';
   box.replaceChildren(h('table', {},
     h('thead', {}, h('tr', {}, ['Clip', 'Date', 'Instagram', 'YouTube', 'Raw file', ''].map(t => h('th', {}, t)))),
     h('tbody', {}, rows.map(r => {
@@ -453,15 +495,111 @@ async function loadHistorySummary() {
   } catch {}
 }
 $('#ureload').onclick = loadHistory;
+/* ---------- the reel pipeline: burn the captions, then make the drafts ---------- */
+const PIPE_LABEL = { queued: 'Waiting in line', burning: 'Burning in the captions', drafting: 'Making 3 caption drafts', failed: 'Failed' };
+function paintPipe(box, p) {
+  if (!p) { box.hidden = true; box.replaceChildren(); return; }
+  box.hidden = false;
+  const kids = [h('strong', {}, PIPE_LABEL[p.status] || p.status), ' · ', p.step || ''];
+  if (p.status === 'burning' && p.pct != null) kids.push(h('div', {}, h('progress', { max: 100, value: p.pct, 'aria-label': 'Caption burn-in progress' }), ` ${p.pct}%`));
+  if (p.status === 'drafting' || p.status === 'burning') kids.push(h('div', { class: 'meta' }, (p.steps || []).join(' → ')));
+  if (p.error) kids.push(h('div', { class: 'err' }, p.error));
+  if (p.note && p.status === 'queued') kids.push(h('div', { class: 'muted' }, p.note));
+  if (p.status === 'failed') kids.push(h('div', {}, h('button', { class: 'btn', type: 'button', onclick: async e => {
+    e.target.disabled = true; try { await api('/api/pipeline/retry', { clip: box.dataset.clip }); loadClips(); } catch (err) { e.target.disabled = false; say(err.message); } } }, 'Try again')));
+  box.replaceChildren(...kids);
+}
+let pipeActive = '', pipeTimer = null;
+async function pipeTick() {
+  clearTimeout(pipeTimer);
+  let d = null;
+  try { d = await api('/api/pipeline'); } catch { /* try again later */ }
+  if (d) {
+    const names = Object.entries(d.items).filter(([, p]) => p.status !== 'failed').map(([n, p]) => n + ':' + p.status).sort().join('|');
+    const boxes = [...document.querySelectorAll('.pipe')];
+    if (names !== pipeActive && !document.hidden) { pipeActive = names; loadClips(); }       // a clip changed state: show the new card
+    else for (const b of boxes) paintPipe(b, d.items[b.dataset.clip]);
+    pipeTimer = setTimeout(pipeTick, d.active ? 3000 : 15000);
+  } else pipeTimer = setTimeout(pipeTick, 15000);
+}
+
 async function loadClips() {
   const box = $('#cliplist');
   try {
+    await loadSchedSummary();
     const data = await api('/api/clips');
     box.replaceChildren(...(data.clips.length ? data.clips.map(clipCard) : [h('div', { class: 'empty' },
       h('p', { style: 'margin:auto' }, 'The inbox is empty. Copy a vertical clip (MP4 or MOV) to ', h('code', {}, status.clips_dir), ', then select Refresh.'))]));
   } catch (e) { box.replaceChildren(h('p', { class: 'log err' }, e.message)); }
 }
-$('#reload').onclick = loadClips;
+$('#reload').onclick = () => { api('/api/pipeline/scan', {}).catch(() => {}); loadClips(); };
+
+/* ---------- schedule ---------- */
+let sched = { queue: [], next_slot: null }, planData = null;
+async function loadSchedSummary() { try { sched = await api('/api/schedule'); } catch (e) { /* the clip list works without it */ } }
+const BADGE = { scheduled: 'READY', done: 'READY', running: 'REVIEW', needs_review: 'FIX', missed: 'FIX', failed: 'FIX', cancelled: '' };
+function renderReady() {
+  const n = (sched.ready || []).length, b = $('#sall');
+  b.disabled = !n; b.textContent = n ? `Schedule ${n} ready ${n === 1 ? 'clip' : 'clips'}` : 'Schedule';
+  $('#sready').textContent = n ? 'One press schedules every clip that has all 3 caption drafts. The pace rule picks the slots. The press is your approval. The posts start from reminders, also when the dashboard is stopped.'
+    : 'No clip is ready. A clip needs all 3 caption drafts.';
+}
+function renderQueue() {
+  renderReady();
+  const rows = sched.queue || [];
+  $('#sinfo').textContent = `${rows.filter(r => r.status === 'scheduled').length} scheduled. Now: ${sched.now_ist || ''} IST`;
+  $('#sbot').textContent = sched.bot_ready ? 'Scheduling messages go to the scheduling bot.'
+    : 'The scheduling bot is not set up yet: messages are only written to data/sched-notify.log. Put the token on line 1 of ~/.config/social-dashboard/sched-bot.token and the chat id on line 1 of sched-bot.chat.';
+  if (!rows.length) return $('#squeue').replaceChildren(h('p', { class: 'muted' }, 'Nothing is scheduled.'));
+  const detail = r => {
+    const t = r.trial, bits = [];
+    if (r.error) bits.push(h('div', { class: 'err' }, r.error));
+    if ((r.moves || []).length) bits.push(h('div', { class: 'muted' }, 'Moved because the Pi was off or late: ' + r.moves.map(m => `${m.from} → ${m.how === 'now' ? 'at once' : m.to}`).join(', ')));
+    if (t && t.status === 'pending') bits.push(h('div', { class: 'muted' }, `Trial numbers at ${t.insights_ist} IST`));
+    if (t && ['scored', 'partial'].includes(t.status)) bits.push(h('div', {}, `Trial winner: caption ${t.winner + 1} (${Object.entries(t.scores || {}).map(([i, v]) => `${+i + 1}: ${v}`).join(', ')})`));
+    if (t && t.status === 'unavailable') bits.push(h('div', { class: 'err' }, 'Trial numbers did not come back: ' + (t.reason || '')));
+    return bits;
+  };
+  $('#squeue').replaceChildren(h('table', {},
+    h('thead', {}, h('tr', {}, ['Clip', 'Slot (IST)', 'Status', 'Platforms', 'Detail', ''].map(t => h('th', {}, t)))),
+    h('tbody', {}, rows.map(r => {
+      const msg = h('span', { class: 'muted' });
+      const btn = (label, fn, cls = 'btn del') => h('button', { class: cls, type: 'button', onclick: async () => { try { await fn(); await loadSchedule(); loadClips(); } catch (e) { msg.textContent = ' ' + e.message; } } }, label);
+      const acts = [];
+      if (r.status === 'scheduled') acts.push(btn('Cancel', () => api('/api/schedule/cancel', { id: r.id })));
+      if (['failed', 'missed', 'needs_review'].includes(r.status)) acts.push(btn('Dismiss', () => api('/api/schedule/cancel', { id: r.id })));
+      if (r.trial && ['unavailable', 'partial'].includes(r.trial.status)) acts.push(btn('Check the numbers again', () => api('/api/schedule', { mode: 'recheck', id: r.id }), 'btn'));
+      return h('tr', {}, h('td', {}, r.clip), h('td', {}, r.due_ist), h('td', {}, h('span', { class: 'badge ' + (BADGE[r.status] || '') }, r.status)),
+        h('td', {}, (r.platforms || []).join(', ')), h('td', { style: 'white-space:normal;text-align:left' }, detail(r)), h('td', {}, acts, msg));
+    }))));
+}
+async function loadSchedule() { await loadSchedSummary(); renderQueue(); }
+$('#sreload').onclick = loadSchedule;
+function renderPlan(p) {
+  $('#srule').textContent = p.rule;
+  const byDay = {};
+  for (const i of p.items) (byDay[i.due_ist.slice(0, 10) + ' ' + i.day] ||= []).push(i);
+  $('#spreview').replaceChildren(
+    ...(p.items.length ? [h('table', {}, h('thead', {}, h('tr', {}, ['Day', 'Time (IST)', 'Clip', 'Source stream', 'Captions', 'Platforms'].map(t => h('th', {}, t)))),
+      h('tbody', {}, Object.entries(byDay).flatMap(([day, list]) => list.map((i, k) => h('tr', {}, h('td', {}, k ? '' : day), h('td', {}, i.due_ist.slice(11)),
+        h('td', {}, i.clip), h('td', {}, i.source), h('td', {}, String(i.captions)), h('td', {}, i.platforms.join(', ')))))))] : [h('p', { class: 'muted' }, 'No clip can be scheduled.')]),
+    ...(p.skipped.length ? [h('p', { class: 'note' }, `${p.skipped.length} ${p.skipped.length === 1 ? 'clip is' : 'clips are'} skipped (not ready, 3 drafts needed): `, p.skipped.map(x => x.clip).join(', '), '. Open the clip, select Suggest 3 captions.')] : []));
+  $('#ssum').textContent = p.items.length ? `Preview: ${p.items.length} clips. Nothing is saved.` : '';
+}
+$('#splan').onclick = async () => {
+  $('#ssum').textContent = 'Make the plan…';
+  try { planData = await api('/api/schedule', { mode: 'plan' }); renderPlan(planData); }
+  catch (e) { planData = null; $('#ssum').textContent = e.message; }
+};
+$('#sall').onclick = async () => {
+  const b = $('#sall'); b.disabled = true; $('#ssum').textContent = 'Schedule…';
+  try {
+    const r = await api('/api/schedule', { mode: 'all' });
+    $('#ssum').textContent = `${r.saved.length} clips are scheduled.`; say('The clips are scheduled.');
+    planData = null; $('#spreview').replaceChildren(); $('#srule').textContent = '';
+    await loadSchedule(); loadClips();
+  } catch (e) { $('#ssum').textContent = e.message; await loadSchedule(); }
+};
 
 /* ---------- analytics ---------- */
 function platformBlock(title, color, p, cols) {
@@ -504,9 +642,9 @@ $('#ytoff').onclick = act(() => api('/api/disconnect', { platform: 'youtube' }).
 $('#ytsave').onclick = act(async () => { await api('/api/config', { yt_client_id: $('#ytid').value, yt_client_secret: $('#ytsecret').value }); $('#ytsecret').value = ''; });
 $('#ytconnect').onclick = async () => { try { const u = (await api('/api/yt/auth-url')).url; if (!window.open(u, '_blank')) $('#setupmsg').replaceChildren(h('a', { href: u, target: '_blank', rel: 'noopener' }, 'Open the Google login')); } catch (e) { $('#setupmsg').textContent = 'Error: ' + e.message; } };
 $('#ytx').onclick = act(async () => { await api('/api/yt/exchange', { url: $('#yturl').value }); $('#yturl').value = ''; return 'YouTube is connected.'; });
-$('#profsave').onclick = act(() => api('/api/config', { profile: $('#profile').value, privacy: $('#privacy').value }).then(() => 'The profile is saved.'));
+$('#profsave').onclick = act(() => api('/api/config', { profile: $('#profile').value, privacy: $('#privacy').value, trial_hours: $('#trialh').value }).then(() => 'The settings are saved.'));
 
-loadStatus().then(() => { loadClips(); const t = location.hash.slice(1); if (['uploaded', 'analytics', 'setup'].includes(t)) show(t); });
+loadStatus().then(() => { loadClips(); pipeTick(); const t = location.hash.slice(1); if (['schedule', 'uploaded', 'analytics', 'setup'].includes(t)) show(t); });
 </script>
 </body>
 </html>

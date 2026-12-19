@@ -49,3 +49,84 @@ The server has no login of its own. It accepts two types of request:
 
 The values `SOCIAL_PUBLIC_HOST`, `CF_ACCESS_TEAM` and `CF_ACCESS_AUD` are in the systemd unit. If you make the
 Access application again, put the new AUD tag in the unit.
+
+## Scheduling (reels)
+
+The clip card has **Schedule** (queue a post) and **Post now** (the old direct upload).
+The **Schedule** tab has one button, **Schedule N ready clips**. One press is your approval. The dashboard takes every ready clip
+(all 3 caption drafts present, not being prepared), spreads them over slots with the pace rule below, saves them and adds one
+reminder line for each. There is no second click. **Preview only** shows the same list and saves nothing.
+Publishing then runs only from the reminder lines through `post-scheduled`, so it works when the dashboard is stopped.
+
+- Queue: `data/state.json`, key `queue`. Statuses: scheduled, running, done, failed, cancelled, missed, needs_review.
+- Time zone: IST. The job starts 10 minutes before the slot. A post that is up to 120 minutes late goes out at once.
+  A post that is more than 120 minutes late is recovered (next section). Nothing is dropped as "missed" any more.
+- Pace: `per_day = ceil(waiting/7)`, 1 to 4. Window 11:00-23:00 IST. Gap at least 90 minutes. Oldest clip first, round-robin by source stream.
+- Each entry has one `cmd:` line in `~/.config/reminders/reminders.txt` that runs `~/bin/post-scheduled <id>`.
+  The script waits for DNS, starts the dashboard if it is off, and calls `POST /api/schedule/run` on loopback. It is safe to run twice.
+- Approval hash: file, cover, captions, time and platforms. If one changes, the entry goes to needs_review and nothing posts.
+- Instagram: 3 trial reels per clip (one per caption, `graduation_strategy` MANUAL). After the trial check delay (24 or 48 hours, a setting) the insights are scored
+  and the winner goes to Telegram with a permalink. Open it and tap Share to everyone.
+- YouTube: one upload with the first caption, private with `publishAt` set to the slot.
+- A send that breaks half way or hits a rate limit becomes needs_review. The dashboard never resends it by itself.
+- Telegram: all scheduling messages go to a separate bot. Files in `~/.config/social-dashboard/`:
+  `sched-bot.token` (line 1) and `sched-bot.chat` (line 1). If they hold placeholders, the message goes to `data/sched-notify.log` only.
+  After you message the bot, run `post-scheduled find-chat` to fill the chat id.
+- The dashboard stays off at boot. The reminder timer starts it when a post is due (`post-scheduled` waits for DNS, then runs
+  `systemctl --user start social-dashboard`; the user manager lingers, so this works after a boot without a login).
+
+## The Pi was off at post time
+
+`reminders.timer` runs `remind run` 30 seconds after the user manager starts (and `Persistent=true`), so every line that was due
+while the Pi was off runs after boot, however old it is (a plain reminder of 5 days ago also fires; this is tested).
+For a post line, `post-scheduled` starts the dashboard and calls `/api/schedule/run`. The dashboard also checks at its own start
+and every 5 minutes. For each scheduled entry that is more than 120 minutes late (`sched_recover`), oldest first:
+
+- **At once**, if now is inside the daily window (11:00-23:00 IST) and the last post is at least 90 minutes ago.
+  The last post counts every entry that was done, running, or interrupted after a send. At most one entry goes at once.
+- **Otherwise it moves** to the next free slot of the pace rule (`per_day = ceil(pending/7)`, 1 to 4), at least 15 minutes ahead
+  and at least 90 minutes after the previous post.
+- **Later posts shift** later when they would break the gap. A later post that already holds the gap keeps its slot.
+  The order of the posts stays the same. The approval hash is made again for the new time, but only if the file and captions
+  are the same as approved; if not, the entry becomes needs_review and nothing posts.
+- **One Telegram message** on the reel bot lists what posted at once, what moved and the new times.
+- Reminder lines follow the queue. `remind run` holds its lock while it runs `post-scheduled`, so the dashboard fixes the lines in a
+  thread that waits for the lock (`sched_fix_lines`: one line for each scheduled entry at slot minus 10 minutes; lines of entries
+  that are not scheduled are removed). An old line of a moved entry ends with exit 0 and does nothing.
+- `post-scheduled` never gives up on a late post. If there is no network or the dashboard does not start (for example the storage card is
+  not mounted yet), it exits 1 and `remind` tries again each minute.
+- **Never resent:** an entry that was running, or broke after a send started, is needs_review. No sweep, recovery or reminder run
+  sends it again, because that could post twice. Check Instagram and YouTube, then dismiss it.
+
+## Reel pipeline (captions burned in, then drafts)
+
+When the dashboard runs, it scans `inbox/` at the start and every 2 minutes. It handles each new clip, one at a time, in the background.
+It never schedules, approves or posts. You choose the slots in the Schedule tab.
+
+1. **Burn in the captions** (`burnin.py`, the style of the approved GTA 6 samples). Bold word-by-word captions, the key word in
+   yellow, the hook at the top (after the title card of the clip tool), and a green pop-up for a reward that has an amount
+   (not for a goal or an unconfirmed counter). The text comes only from the timed lines of the clip record in the MP4 tags
+   (`clipping.short/1` rev 2: `dialogue`, `onscreen_text`, `rewards`). Claude (Sonnet) chooses the phrases. The code checks every
+   phrase (length, time, no overlap, no swear words). The result is `NAME_captioned.mp4` with its cover. The original and its cover
+   move to `inbox/originals/` and stay unchanged. The new file has the same tags and one more field, `burned_captions`.
+2. **Make 3 caption drafts** with the same step as the caption button on each card.
+
+**Skipped:** a clip that already has caption drafts; a `_captioned` file; a clip with `burned_captions` or the feature
+`subtitles` (the captions are already in the picture; only the drafts are made); a clip with no record or no timed text (the
+captions are not burned; only the drafts are made). A file that changed in the last 45 seconds waits (the copy can be incomplete).
+
+**Progress** shows on each card (waiting, burning with a percent bar, drafting). While a clip is prepared, Schedule, Post now,
+Suggest and Delete are off for it. A failed clip shows the reason and **Try again**. The next clip goes on. The state is
+`state.json`, key `pipeline` (queued, burning, drafting, done, failed, skipped). A done clip is not processed again.
+The pipeline waits while an upload or a scheduled post runs. After a restart a running clip goes back to the queue.
+
+To burn captions by hand: `python3 burnin.py SRC.mp4 PLAN.json DST.mp4` (the plan format is in the file).
+Environment values for tests: `SOCIAL_PIPE_SCAN` (seconds, default 120), `SOCIAL_PIPE_STABLE` (seconds, default 45).
+
+## Trial check delay
+
+After a clip posts, the reel bot sends a Telegram message with the link of the best trial Reel. Share it to your profile
+(Instagram: open the Reel, then Share to everyone). The delay is a setting in the Setup tab: **24 or 48 hours** (default 48,
+because Instagram numbers can take up to 48 hours; at 24 hours some can be missing). A change applies to the next post. Each
+queue entry keeps its own delay. It is the existing check (`post-scheduled <id> insights`). If no numbers come back, the
+message lists the links of the trial Reels.
