@@ -157,7 +157,7 @@ ol { padding-left: 20px; } ol li { margin: 5px 0; max-width: 72ch; }
 </main>
 
 <main id="schedule" hidden>
-  <div class="row"><button class="btn" id="splan">Preview only</button>
+  <div class="row"><button class="btn" id="splan">Preview the spread</button>
     <button class="btn go" id="sall" disabled>Schedule</button><span class="muted" id="ssum"></span></div>
   <p class="muted" id="sready"></p>
   <p class="muted" id="srule"></p>
@@ -312,8 +312,6 @@ function clipCard(c, i) {
   const sugBtn = h('button', { class: 'btn', type: 'button' }, 'Suggest 3 captions');
   const upBtn = h('button', { class: 'btn', type: 'button', disabled: true }, 'Post now');
   const schBtn = h('button', { class: 'btn go', type: 'button', disabled: true }, 'Schedule');
-  const when = h('input', { type: 'datetime-local', 'aria-label': 'Slot, India time', style: 'width:auto' });
-  when.value = (sched.next_slot || '').replace(' ', 'T');
   const upHint = h('span', { class: 'muted' });
   const pipeBox = h('div', { class: 'note pipe', role: 'status', hidden: true });
   pipeBox.dataset.clip = c.name;
@@ -333,9 +331,10 @@ function clipCard(c, i) {
     const picked = st.selected !== null;
     const any = igOn.checked || ytOn.checked;
     const text = (!igOn.checked || igc.value.trim()) && (!ytOn.checked || ytt.value.trim());
-    upBtn.disabled = schBtn.disabled = busy || !picked || !any || !text || !!c.scheduled || prepping;
+    upBtn.disabled = busy || !picked || !any || !text || !!c.scheduled || prepping;
+    schBtn.disabled = busy || !any || !!c.scheduled || prepping || st.options.length < 3;
     sugBtn.disabled = prepping || busy;
-    upHint.textContent = prepping ? 'The dashboard is preparing this clip.' : c.scheduled ? 'This clip is in the schedule.' : busy ? '' : !picked ? 'Select a caption first.' : !any ? 'Connect a platform in Setup.' : !text ? 'The caption or the title is empty.' : 'Schedule uses the slot (IST). Post now sends at once.';
+    upHint.textContent = prepping ? 'The dashboard is preparing this clip.' : c.scheduled ? 'This clip is in the queue.' : busy ? '' : !any ? 'Connect a platform in Setup.' : st.options.length < 3 ? 'Schedule needs all 3 caption drafts. Select Suggest 3 captions.' : !picked ? 'Schedule adds the clip to the queue; the dashboard picks the time. Post now needs a selected caption.' : 'Schedule adds the clip to the queue; the dashboard picks the time. Post now sends at once.';
   }
   function showLint(l) {
     if (!l) return lintBox.replaceChildren();
@@ -390,14 +389,14 @@ function clipCard(c, i) {
     busy = false; gate();
   };
   schBtn.onclick = async () => {
-    busy = true; gate(); log.hidden = false; log.textContent = 'Save the slot…';
+    busy = true; gate(); log.hidden = false; log.textContent = 'Add to the queue…';
     const platforms = [igOn.checked && 'instagram', ytOn.checked && 'youtube'].filter(Boolean);
-    const first = { ig_caption: igc.value, yt_title: ytt.value, yt_description: ytd.value };
-    const caps = [first, ...st.options.filter((_, k) => k !== st.selected).map(o => ({ ig_caption: o.ig_caption, yt_title: o.yt_title, yt_description: o.yt_description }))].slice(0, 3);
     try {
-      const r = await api('/api/schedule', { mode: 'one', clip: c.name, due_ist: when.value.replace('T', ' '), platforms, captions: caps, privacy: priv.value });
-      log.replaceChildren(h('div', { class: 'fin' }, `Scheduled for ${r.saved[0].due_ist} IST. The clip stays in the inbox until then.`));
-      say('The clip is scheduled.'); c.scheduled = { status: 'scheduled', due_ist: r.saved[0].due_ist }; upHint.textContent = ''; busy = false; gate(); loadClips(); return;
+      await saveDraft();                       // the selected caption goes first, with your edits
+      const r = await api('/api/schedule', { mode: 'queue', clips: [c.name], platforms, privacy: priv.value });
+      const mine = r.saved[0];
+      log.replaceChildren(h('div', { class: 'fin' }, `In the queue. Slot: ${mine.due_ist} IST. The dashboard picks the times and can move them when new clips join.` + (r.moved.length ? ` ${r.moved.length} other ${r.moved.length === 1 ? 'clip' : 'clips'} moved.` : '')));
+      say('The clip is in the queue.'); c.scheduled = { status: 'scheduled', due_ist: mine.due_ist }; upHint.textContent = ''; busy = false; gate(); loadClips(); return;
     } catch (e) { log.replaceChildren(h('span', { class: 'err' }, e.message)); }
     busy = false; gate();
   };
@@ -433,9 +432,9 @@ function clipCard(c, i) {
   return h('article', { class: 'clip', style: `--i:${i}` },
     view,
     h('div', {},
-      c.scheduled ? h('div', { class: 'note' }, `Scheduled for ${c.scheduled.due_ist} IST (${c.scheduled.status}). The clip stays in the inbox until the job posts it. `,
+      c.scheduled ? h('div', { class: 'note' }, `In the queue: ${c.scheduled.due_ist} IST (${c.scheduled.status}). The dashboard can move the slot when new clips join. The clip stays in the inbox until the job posts it. `,
         c.scheduled.error ? h('div', { class: 'err' }, c.scheduled.error) : null,
-        c.scheduled.status === 'scheduled' ? h('button', { class: 'btn del', type: 'button', onclick: async e => { try { await api('/api/schedule/cancel', { id: c.scheduled.id }); loadClips(); } catch (er) { e.target.after(' ' + er.message); } } }, 'Cancel the schedule') : null) : null,
+        c.scheduled.status === 'scheduled' ? h('button', { class: 'btn del', type: 'button', onclick: async e => { try { await api('/api/schedule/cancel', { id: c.scheduled.id }); loadClips(); } catch (er) { e.target.after(' ' + er.message); } } }, 'Remove from the queue') : null) : null,
       h('h2', {}, c.name), c.meta_title ? h('div', { class: 'muted' }, c.meta_title) : null,
       h('div', { class: 'meta' }, `${dur(c.duration)} · ${c.width}×${c.height} · ${(c.size / 1e6).toFixed(1)} MB · ${c.vcodec || '?'}`),
       pipeBox,
@@ -444,9 +443,9 @@ function clipCard(c, i) {
       note, h('div', { class: 'row', style: 'margin-top:8px' }, sugBtn, h('span', { class: 'muted' }, 'Claude looks at 4 frames of the clip. It does not hear the sound.')),
       h('div', { class: 'stepno' }, '2 · Select a caption'),
       h('fieldset', {}, h('legend', { style: 'position:absolute;left:-9999px' }, 'Caption options'), optBox), editor,
-      h('div', { class: 'stepno' }, '3 · Schedule or post'),
+      h('div', { class: 'stepno' }, '3 · Add to the queue or post'),
       h('div', { class: 'row' }, igLab, ytLab, h('label', {}, 'YouTube visibility ', priv)),
-      h('div', { class: 'row', style: 'margin-top:12px' }, h('label', {}, 'Slot (IST) ', when), schBtn, upBtn, upHint),
+      h('div', { class: 'row', style: 'margin-top:12px' }, schBtn, upBtn, upHint),
       bar, log,
       h('div', { class: 'row', style: 'margin-top:18px' }, del, h('span', { class: 'muted' }, 'Removes the file from the Pi. The clip is not uploaded.'), delMsg)));
 }
@@ -535,14 +534,17 @@ async function loadClips() {
 $('#reload').onclick = () => { api('/api/pipeline/scan', {}).catch(() => {}); loadClips(); };
 
 /* ---------- schedule ---------- */
-let sched = { queue: [], next_slot: null }, planData = null;
+let sched = { queue: [], times: null }, planData = null;
 async function loadSchedSummary() { try { sched = await api('/api/schedule'); } catch (e) { /* the clip list works without it */ } }
 const BADGE = { scheduled: 'READY', done: 'READY', running: 'REVIEW', needs_review: 'FIX', missed: 'FIX', failed: 'FIX', cancelled: '' };
 function renderReady() {
   const n = (sched.ready || []).length, b = $('#sall');
   b.disabled = !n; b.textContent = n ? `Schedule ${n} ready ${n === 1 ? 'clip' : 'clips'}` : 'Schedule';
-  $('#sready').textContent = n ? 'One press schedules every clip that has all 3 caption drafts. The pace rule picks the slots. The press is your approval. The posts start from reminders, also when the dashboard is stopped.'
-    : 'No clip is ready. A clip needs all 3 caption drafts.';
+  const tm = sched.times;
+  $('#sready').textContent = (n ? 'Schedule adds every clip that has all 3 caption drafts to the queue. There is no time to pick: the dashboard spreads the whole queue by its size, using the best times of the skill ig-plan'
+    : 'No clip is ready. A clip needs all 3 caption drafts. The dashboard spreads the queue by its size, using the best times of the skill ig-plan')
+    + (tm ? ` (${tm.slots} IST, at most ${tm.max_per_day} a day; source: ${tm.source}).` : '.')
+    + ' When new clips join, the clips that are not posted yet are spread again. The press is your approval. The posts start from reminders, also when the dashboard is stopped.';
 }
 function renderQueue() {
   renderReady();
@@ -550,11 +552,11 @@ function renderQueue() {
   $('#sinfo').textContent = `${rows.filter(r => r.status === 'scheduled').length} scheduled. Now: ${sched.now_ist || ''} IST`;
   $('#sbot').textContent = sched.bot_ready ? 'Scheduling messages go to the scheduling bot.'
     : 'The scheduling bot is not set up yet: messages are only written to data/sched-notify.log. Put the token on line 1 of ~/.config/social-dashboard/sched-bot.token and the chat id on line 1 of sched-bot.chat.';
-  if (!rows.length) return $('#squeue').replaceChildren(h('p', { class: 'muted' }, 'Nothing is scheduled.'));
+  if (!rows.length) return $('#squeue').replaceChildren(h('p', { class: 'muted' }, 'The queue is empty.'));
   const detail = r => {
     const t = r.trial, bits = [];
     if (r.error) bits.push(h('div', { class: 'err' }, r.error));
-    if ((r.moves || []).length) bits.push(h('div', { class: 'muted' }, 'Moved because the Pi was off or late: ' + r.moves.map(m => `${m.from} → ${m.how === 'now' ? 'at once' : m.to}`).join(', ')));
+    if ((r.moves || []).length) bits.push(h('div', { class: 'muted' }, 'Moved (' + (r.moves.some(m => m.how === 'spread') ? 'new clips joined the queue, or the Pi was off or late' : 'the Pi was off or late') + '): ' + r.moves.map(m => `${m.from} → ${m.how === 'now' ? 'at once' : m.to}`).join(', ')));
     if (t && t.status === 'pending') bits.push(h('div', { class: 'muted' }, `Trial numbers at ${t.insights_ist} IST`));
     if (t && ['scored', 'partial'].includes(t.status)) bits.push(h('div', {}, `Trial winner: caption ${t.winner + 1} (${Object.entries(t.scores || {}).map(([i, v]) => `${+i + 1}: ${v}`).join(', ')})`));
     if (t && t.status === 'unavailable') bits.push(h('div', { class: 'err' }, 'Trial numbers did not come back: ' + (t.reason || '')));
@@ -580,11 +582,11 @@ function renderPlan(p) {
   const byDay = {};
   for (const i of p.items) (byDay[i.due_ist.slice(0, 10) + ' ' + i.day] ||= []).push(i);
   $('#spreview').replaceChildren(
-    ...(p.items.length ? [h('table', {}, h('thead', {}, h('tr', {}, ['Day', 'Time (IST)', 'Clip', 'Source stream', 'Captions', 'Platforms'].map(t => h('th', {}, t)))),
+    ...(p.items.length ? [h('table', {}, h('thead', {}, h('tr', {}, ['Day', 'Time (IST)', 'Clip', 'Change', 'Source stream', 'Captions', 'Platforms'].map(t => h('th', {}, t)))),
       h('tbody', {}, Object.entries(byDay).flatMap(([day, list]) => list.map((i, k) => h('tr', {}, h('td', {}, k ? '' : day), h('td', {}, i.due_ist.slice(11)),
-        h('td', {}, i.clip), h('td', {}, i.source), h('td', {}, String(i.captions)), h('td', {}, i.platforms.join(', ')))))))] : [h('p', { class: 'muted' }, 'No clip can be scheduled.')]),
+        h('td', {}, i.clip), h('td', {}, i.kind === 'new' ? 'new' : i.kind === 'moved' ? `moves from ${i.old_due_ist}` : 'same'), h('td', {}, i.source), h('td', {}, String(i.captions)), h('td', {}, i.platforms.join(', ')))))))] : [h('p', { class: 'muted' }, 'No clip can be scheduled.')]),
     ...(p.skipped.length ? [h('p', { class: 'note' }, `${p.skipped.length} ${p.skipped.length === 1 ? 'clip is' : 'clips are'} skipped (not ready, 3 drafts needed): `, p.skipped.map(x => x.clip).join(', '), '. Open the clip, select Suggest 3 captions.')] : []));
-  $('#ssum').textContent = p.items.length ? `Preview: ${p.items.length} clips. Nothing is saved.` : '';
+  $('#ssum').textContent = p.items.length ? `Preview: ${p.waiting} new, ${p.moved} moved, ${p.total} in the queue. Nothing is saved.` : '';
 }
 $('#splan').onclick = async () => {
   $('#ssum').textContent = 'Make the plan…';
@@ -594,8 +596,8 @@ $('#splan').onclick = async () => {
 $('#sall').onclick = async () => {
   const b = $('#sall'); b.disabled = true; $('#ssum').textContent = 'Schedule…';
   try {
-    const r = await api('/api/schedule', { mode: 'all' });
-    $('#ssum').textContent = `${r.saved.length} clips are scheduled.`; say('The clips are scheduled.');
+    const r = await api('/api/schedule', { mode: 'queue' });
+    $('#ssum').textContent = `${r.saved.length} ${r.saved.length === 1 ? 'clip' : 'clips'} added to the queue.` + (r.moved.length ? ` ${r.moved.length} queued ${r.moved.length === 1 ? 'clip' : 'clips'} moved to new times.` : ''); say('The clips are in the queue.');
     planData = null; $('#spreview').replaceChildren(); $('#srule').textContent = '';
     await loadSchedule(); loadClips();
   } catch (e) { $('#ssum').textContent = e.message; await loadSchedule(); }

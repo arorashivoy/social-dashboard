@@ -1341,7 +1341,7 @@ def upload_job(job, name, body):
 IST = timezone(timedelta(hours=5, minutes=30))
 SCHED_LEAD_MIN = 10                 # the reminder starts the job this long before the slot
 SCHED_LATE_MIN = 120                # later than this after the slot: missed, never posted
-SCHED_WINDOW = (11 * 60, 23 * 60)   # the posting window, in minutes of the day (IST)
+SCHED_WINDOW = (11 * 60, 23 * 60)   # a late post may go out at once only inside this window (IST); the slots come from best_times()
 SCHED_MIN_GAP = 90                  # minutes between two posts
 SCHED_MAX_PER_DAY = 4
 SCHED_MIN_AHEAD = SCHED_LEAD_MIN + 5   # a slot is at least this many minutes from now (the reminder needs time)
@@ -1515,8 +1515,12 @@ def captions_for(name):
     dr = state()["drafts"].get(name, {})
     opts = [clean_caption(o) for o in dr.get("options") or [] if isinstance(o, dict) and str(o.get("ig_caption", "")).strip()][:3]
     sel = dr.get("selected")
-    if isinstance(sel, int) and 0 < sel < len(opts):
-        opts.insert(0, opts.pop(sel))
+    if isinstance(sel, int) and 0 <= sel < len(opts):
+        first = opts.pop(sel)
+        edited = clean_caption(dr)         # the editor of the card saves your edits of the selected caption here
+        if edited["ig_caption"] and edited["yt_title"]:
+            first = edited
+        opts.insert(0, first)
     if not opts and str(dr.get("ig_caption", "")).strip() and str(dr.get("yt_title", "")).strip():
         opts = [clean_caption(dr)]
     return [o for o in opts if o["yt_title"] or o["ig_caption"]]
@@ -1530,18 +1534,62 @@ def approval_hash(path, caps, due, platforms):
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
+BEST_TIMES_FILE = Path(os.environ.get("SOCIAL_BEST_TIMES", str(SKILLS / "ig-plan" / "SKILL.md")))
+BEST_DEFAULT = ([19 * 60 + 30, 18 * 60, 21 * 60], 3)   # used only if the skill has no valid best-times block
+SCHED_FREEZE_MIN = 60       # an entry that is due within this time (or late) is not moved when the queue is spread again
+
+
+def best_times():
+    """The post times of a day (minutes since midnight, IST), the most preferred first, and the most posts in a day.
+    They come from the fenced block `best-times` in the skill ig-plan (section "When to post"), read on each call.
+    If the block is missing or not valid, the defaults above are used and `source` says so."""
+    slots, per_day, source = list(BEST_DEFAULT[0]), BEST_DEFAULT[1], "default (no valid best-times block in the skill ig-plan)"
+    try:
+        text = BEST_TIMES_FILE.read_text()
+    except OSError:
+        text = ""
+    m = re.search(r"```best-times[ \t]*\n(.*?)```", text, re.S)
+    if m:
+        kv = {}
+        for line in m.group(1).splitlines():
+            if ":" in line and not line.strip().startswith("#"):
+                k, v = line.split(":", 1)
+                kv[k.strip().lower()] = v.strip()
+        got = []
+        for tok in re.split(r"[,\s]+", kv.get("slots", "")):
+            mm = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", tok)
+            if mm:
+                minute = int(mm.group(1)) * 60 + int(mm.group(2))
+                if minute not in got and all(abs(minute - g) >= SCHED_MIN_GAP for g in got):   # the gap holds; the first one wins
+                    got.append(minute)
+        tz = kv.get("timezone", "Asia/Kolkata")
+        if got and tz in ("Asia/Kolkata", "IST"):
+            slots, source = got, "skill ig-plan"
+            try:
+                per_day = int(kv.get("max_per_day", len(got)))
+            except ValueError:
+                per_day = len(got)
+        elif got:
+            source = f"default (the skill gives the time zone {tz}; the dashboard works in IST)"
+    per_day = max(1, min(per_day, len(slots), SCHED_MAX_PER_DAY))
+    return {"slots": slots, "max_per_day": per_day, "source": source,
+            "text": ", ".join(f"{x // 60:02d}:{x % 60:02d}" for x in slots)}
+
+
+def per_day_for(n):
+    """How many posts a day for n queued reels: the queue should be done in about a week (1 to the limit of the skill)."""
+    return min(max(math.ceil(n / 7), 1), best_times()["max_per_day"]) if n else 0
+
+
 def slot_grid(per_day, first_ts, count, held):
-    """The next `count` free slots from first_ts. Slots sit in the middle of equal parts of the window.
-    A slot is free if no held time is closer than SCHED_MIN_GAP minutes."""
-    span = SCHED_WINDOW[1] - SCHED_WINDOW[0]
-    gap = max(span / per_day, SCHED_MIN_GAP)
-    per_day = max(1, min(per_day, int(span // gap)))
+    """The next `count` free slots from first_ts. Each day uses the first `per_day` times of the best-times list
+    (most preferred first), in clock order. A slot is free if no held time is closer than SCHED_MIN_GAP minutes."""
+    minutes = sorted(best_times()["slots"][:max(1, min(per_day, best_times()["max_per_day"]))])
     out, today = [], datetime.fromtimestamp(first_ts, IST).date()
     for d in range(120):
         day = today + timedelta(days=d)
         base = datetime(day.year, day.month, day.day, tzinfo=IST)
-        for k in range(per_day):
-            minute = 5 * round((SCHED_WINDOW[0] + gap * (k + 0.5)) / 5)
+        for minute in minutes:
             ts = (base + timedelta(minutes=minute)).timestamp()
             if ts < first_ts or any(abs(ts - h) < SCHED_MIN_GAP * 60 for h in list(held) + out):
                 continue
@@ -1551,17 +1599,9 @@ def slot_grid(per_day, first_ts, count, held):
     return out
 
 
-def held_times():
-    return [q["due"] for q in state().get("queue", []) if q["status"] in ACTIVE and q["due"] > now() - 86400]
-
-
 def connected_platforms():
     c = config()
     return [p for p, ok in (("instagram", bool(c.get("ig_token"))), ("youtube", bool(c.get("yt_refresh_token")))) if ok]
-
-
-def plan_hash(items):
-    return hashlib.sha256(json.dumps([[i["clip"], i["due"], i["approval"]] for i in items]).encode()).hexdigest()
 
 
 READY_DRAFTS = 3            # a clip is ready when all 3 caption drafts are there
@@ -1582,31 +1622,63 @@ def not_ready_reason(name):
     return None
 
 
-def make_plan(platforms):
+def spread_plan(platforms, only=None):
+    """How the queue looks when it is spread now. Nothing is saved here.
+    It has the entries that are scheduled and not near their time (they can move) and the ready clips that wait (new).
+    All of them share the slots of best_times(), `per_day_for(n)` a day, oldest first. An entry that is due within
+    SCHED_FREEZE_MIN minutes, late, running, sent, or changed since the approval keeps its time and only blocks it.
+    `only` is a list of clip names: only these waiting clips join (the button of a clip card)."""
+    t = now()
+    fixed, movable = [], []
+    for it in state().get("queue", []):
+        if it["status"] in ("running", "needs_review"):
+            fixed.append(it["due"])
+        elif it["status"] == "scheduled":
+            path = INBOX / it["clip"]
+            if it["due"] < t + SCHED_FREEZE_MIN * 60 or not path.is_file() or \
+                    approval_hash(path, it["captions"], it["due"], it["platforms"]) != it["approval"]:
+                fixed.append(it["due"])
+            else:
+                movable.append(it)
+    movable.sort(key=lambda x: x["due"])
     eligible, skipped = [], []
-    for p in round_robin(waiting_clips()):
+    cands = round_robin(waiting_clips())
+    if only is not None:
+        skipped += [{"clip": n, "reason": "not in the inbox, or already in the queue"} for n in only if n not in {p.name for p in cands}]
+        cands = [p for p in cands if p.name in only]
+    for p in cands:
         why = not_ready_reason(p.name)
         caps = captions_for(p.name)
         (eligible.append((p, caps)) if not why and caps else skipped.append({"clip": p.name, "reason": why or "no captions yet"}))
-    n = len(eligible)
-    per_day = min(max(math.ceil(n / 7), 1), SCHED_MAX_PER_DAY) if n else 0
-    slots = slot_grid(per_day, now() + SCHED_MIN_AHEAD * 60, n, held_times()) if n else []
+    entries = [("moved", it) for it in movable] + [("new", pc) for pc in eligible]
+    n = len(entries)
+    per_day = per_day_for(n)
+    held = [x for x in fixed if x > t - 86400]
+    last = last_post_time()
+    if last:
+        held.append(last)
+    slots = slot_grid(per_day, t + SCHED_MIN_AHEAD * 60, n, held) if n else []
+    if len(slots) < n:
+        raise ApiError("There are not enough free slots in the next 120 days.")
     items = []
-    for (p, caps), ts in zip(eligible, slots):
-        info = probe(p)
-        items.append({"clip": p.name, "due": int(ts), "due_ist": ist_text(ts),
-                      "day": datetime.fromtimestamp(ts, IST).strftime("%a"), "source": stream_key(p),
-                      "title": info.get("meta_title", ""), "captions": len(caps), "platforms": platforms,
-                      "approval": approval_hash(p, caps, ts, platforms)})
-    return {"items": items, "skipped": skipped, "waiting": n, "per_day": per_day,
-            "plan_hash": plan_hash(items), "platforms": platforms,
-            "rule": f"{n} waiting, {per_day} a day, window {SCHED_WINDOW[0] // 60:02d}:00 to {SCHED_WINDOW[1] // 60:02d}:00 IST, "
-                    f"gap {max((SCHED_WINDOW[1] - SCHED_WINDOW[0]) / max(per_day, 1), SCHED_MIN_GAP):.0f} min" if n else "No clip waits."}
-
-
-def suggest_slot():
-    s = slot_grid(1, now() + SCHED_MIN_AHEAD * 60, 1, held_times())
-    return ist_text(s[0]) if s else None
+    for (kind, x), ts in zip(entries, slots):
+        ts = int(ts)
+        if kind == "moved":
+            path, caps = INBOX / x["clip"], x["captions"]
+            item = {"id": x["id"], "clip": x["clip"], "kind": "same" if ts == x["due"] else "moved", "old_due": x["due"],
+                    "old_due_ist": ist_text(x["due"]), "source": x["source"], "platforms": x["platforms"]}
+        else:
+            path, caps = x
+            item = {"id": None, "clip": path.name, "kind": "new", "source": stream_key(path), "platforms": platforms}
+        item.update({"due": ts, "due_ist": ist_text(ts), "day": datetime.fromtimestamp(ts, IST).strftime("%a"), "captions": len(caps),
+                     "approval": approval_hash(path, caps, ts, item["platforms"])})
+        items.append(item)
+    bt = best_times()
+    new_n = len([i for i in items if i["kind"] == "new"])
+    return {"items": items, "skipped": skipped, "waiting": new_n, "total": n, "per_day": per_day, "platforms": platforms,
+            "moved": len([i for i in items if i["kind"] == "moved"]),
+            "rule": (f"{n} in the queue after this press ({new_n} new), {per_day} a day, at {bt['text']} IST "
+                     f"(best times from the {bt['source']}), gap at least {SCHED_MIN_GAP} min") if n else "No clip waits."}
 
 
 def new_item(path, caps, due, platforms, privacy, approval):
@@ -1617,88 +1689,66 @@ def new_item(path, caps, due, platforms, privacy, approval):
             "attempted": [], "ig_reels": [], "results": {}, "errors": {}, "trial": None}
 
 
-def schedule_save(body):
-    """Save a list of items. All or nothing: a bad item or a failed reminder line saves none.
+def schedule_queue(body):
+    """The press of Schedule: add the ready clips to the queue and spread the whole queue again.
+    The press is the approval. There is no time in the request: the dashboard takes the times from best_times().
+    All or nothing: if a reminder line cannot be added, the lines already added go and nothing is saved.
     The reminder calls run outside the lock: `remind run` can wait for this server while it holds its own lock."""
-    mode = body.get("mode")
     platforms = [p for p in body.get("platforms") or connected_platforms() if p in ("instagram", "youtube")]
     if not platforms:
         raise ApiError("No platform is connected or selected.")
     privacy = body.get("privacy") if body.get("privacy") in ("public", "unlisted", "private") else config().get("privacy", "public")
-    entries = body.get("plan") if mode == "save" else None
-    one_press = mode == "all"
-    if one_press:                                   # the press is the approval of the list that the rule makes now
-        plan = make_plan(platforms)
-        if not plan["items"]:
-            raise ApiError("No clip is ready. A clip needs all 3 caption drafts.")
-        entries = [{"clip": i["clip"], "due": i["due"], "approval": i["approval"]} for i in plan["items"]]
-        mode = "save"
-    if mode == "one":
-        if pipe_busy(str(body.get("clip", ""))):
-            raise ApiError("The dashboard is preparing this clip (captions). Wait until it is complete.")
-        due = ist_ts(body.get("due_ist", ""))
-        caps = [clean_caption(o) for o in body.get("captions") or [] if isinstance(o, dict)][:3]
-        entries = [{"clip": body.get("clip"), "due": due, "approval": None, "caps": caps}]
-    if not isinstance(entries, list) or not entries:
-        raise ApiError("The plan is empty.")
-    if mode == "save" and not one_press:
-        listed = [{"clip": e.get("clip"), "due": int(e.get("due", 0)), "approval": e.get("approval")} for e in entries]
-        if plan_hash(listed) != body.get("plan_hash"):
-            raise ApiError("The list does not match the preview. Make the preview again.")
-
-    def conflict(new):
-        """Return an error text if the new items clash with the queue, else None."""
-        q = state().get("queue", [])
-        taken = [x["due"] for x in q if x["status"] in ACTIVE and x["due"] > now() - 86400]
-        held = {x["clip"] for x in q if x["status"] in ACTIVE}
-        for it in new:
-            if it["clip"] in held:
-                return f"The clip {it['clip']} is already scheduled."
-            if any(abs(it["due"] - t) < SCHED_MIN_GAP * 60 for t in taken):
-                return f"The time {it['due_ist']} IST is less than {SCHED_MIN_GAP} minutes from another post."
-            taken.append(it["due"])
-            held.add(it["clip"])
-        return None
-
+    only = [str(n) for n in body["clips"]] if isinstance(body.get("clips"), list) else None
     with lock:
-        new = []
-        for e in entries:
-            name = e.get("clip")
-            path = INBOX / str(name) if name and name == os.path.basename(str(name)) else None
-            if not path or not path.is_file() or path.suffix.lower() not in VIDEO_EXT:
-                raise ApiError(f"The clip {name} is not in the inbox.")
-            due = int(e["due"])
-            if due < now() + SCHED_MIN_AHEAD * 60:
-                raise ApiError(f"The time {ist_text(due)} IST is too near. Pick a time at least {SCHED_MIN_AHEAD} minutes ahead.")
-            if due > now() + 120 * 86400:
-                raise ApiError("The time is more than 120 days ahead.")
-            caps = e["caps"] if mode == "one" else captions_for(name)
-            if not caps or (not caps[0]["yt_title"] and "youtube" in platforms) or (not caps[0]["ig_caption"] and "instagram" in platforms):
-                raise ApiError(f"The clip {name} has no complete captions.")
-            approval = approval_hash(path, caps, due, platforms)
-            if mode == "save" and approval != e["approval"]:
-                raise ApiError(f"The file or the captions of {name} changed after the preview. Make the preview again.")
-            new.append(new_item(path, caps, due, platforms, privacy, approval))
-        err = conflict(new)
-        if err:
-            raise ApiError(err)
-    added = []
+        plan = spread_plan(platforms, only)
+        news = [i for i in plan["items"] if i["kind"] == "new"]
+        if not news:
+            why = "; ".join(f"{x['clip']}: {x['reason']}" for x in plan["skipped"][:3])
+            raise ApiError("No clip is ready. A clip needs all 3 caption drafts." + (f" ({why})" if why else ""))
+        sig = [(q["id"], q["status"], q["due"]) for q in state().get("queue", [])]
+        new_items, moved = [], []
+        for i in plan["items"]:
+            if i["kind"] == "new":
+                path = INBOX / i["clip"]
+                caps = captions_for(i["clip"])
+                if not path.is_file() or path.suffix.lower() not in VIDEO_EXT:
+                    raise ApiError(f"The clip {i['clip']} is not in the inbox.")
+                if not caps or (not caps[0]["yt_title"] and "youtube" in platforms) or (not caps[0]["ig_caption"] and "instagram" in platforms):
+                    raise ApiError(f"The clip {i['clip']} has no complete captions.")
+                new_items.append(new_item(path, caps, i["due"], platforms, privacy, i["approval"]))
+            elif i["kind"] == "moved":
+                moved.append(i)
+    added = []                                   # (reminder line) added now, removed again if something fails
     try:
-        for it in new:
+        for it in new_items:
             it["reminder"] = remind_add(it["due"] - SCHED_LEAD_MIN * 60, f"cmd: {POST_CMD} {it['id']}")
-            added.append(it)
+            added.append(it["reminder"])
+        for m in moved:
+            m["reminder"] = remind_add(m["due"] - SCHED_LEAD_MIN * 60, f"cmd: {POST_CMD} {m['id']}")
+            added.append(m["reminder"])
         with lock:
-            err = conflict(new)             # nobody else may have taken a slot while the lines were added
-            if err:
-                raise ApiError(err)
+            if sig != [(q["id"], q["status"], q["due"]) for q in state().get("queue", [])]:
+                raise ApiError("The queue changed while it was spread. Press Schedule again.")
             s = state()
-            s.setdefault("queue", []).extend(new)
+            t = now()
+            for m in moved:
+                q = next(x for x in s.setdefault("queue", []) if x["id"] == m["id"])   # state() reads the file: change the copy that is saved
+                hist = (q.get("moves") or []) + [{"from": q["due"], "to": m["due"], "at": t, "how": "spread"}]
+                q.update(due=m["due"], due_ist=m["due_ist"], start_ist=ist_text(m["due"] - SCHED_LEAD_MIN * 60), approval=m["approval"],
+                         moves=hist, orig_due=q.get("orig_due") or q["due"], reminder=m["reminder"], error=None)
+            s.setdefault("queue", []).extend(new_items)
             save("state.json", s)
     except ApiError:
-        for it in added:
-            remind_remove(it["reminder"])
+        for line in added:
+            remind_remove(line)
         raise
-    return new
+    if moved:                                    # the old lines of the moved entries go; they would only end with exit 0
+        lines_dirty.set()
+        threading.Thread(target=sched_fix_lines, daemon=True).start()
+        threading.Thread(target=sched_notify, args=(
+            f"{len(new_items)} new {'reel' if len(new_items) == 1 else 'reels'} joined the queue, so the queue was spread again. "
+            "New times: " + "; ".join(f"{m['clip']}: {m['old_due_ist']} to {m['due_ist']} IST" for m in moved) + ".",), daemon=True).start()
+    return {"saved": new_items, "moved": [{"clip": m["clip"], "from": m["old_due_ist"], "to": m["due_ist"]} for m in moved]}
 
 
 def schedule_cancel(qid):
@@ -1820,7 +1870,7 @@ def sched_recover():
             future = sorted([q for q in queue if q["status"] == "scheduled" and q not in late and q["id"] not in {x["id"] for x in late}
                              and q["due"] >= t - SCHED_LATE_MIN * 60], key=lambda q: q["due"])
             order = late + future
-            per_day = min(max(math.ceil(len(order) / 7), 1), SCHED_MAX_PER_DAY) if order else 1
+            per_day = per_day_for(len(order)) or 1
             cursor = last_post_time()
             late_ids = {q["id"] for q in late}
             plan = []
@@ -2245,10 +2295,12 @@ def queue_view():
 
 def sched_info():
     ready = [p.name for p in waiting_clips() if not not_ready_reason(p.name) and captions_for(p.name)]
-    return {"queue": queue_view(), "next_slot": suggest_slot(), "now_ist": ist_text(now()), "ready": ready,
+    bt = best_times()
+    return {"queue": queue_view(), "times": {"slots": bt["text"], "max_per_day": bt["max_per_day"], "source": bt["source"]},
+            "now_ist": ist_text(now()), "ready": ready,
             "bot_ready": bool(bot_config()), "platforms": connected_platforms(),
-            "settings": {"lead_min": SCHED_LEAD_MIN, "late_min": SCHED_LATE_MIN, "window": "11:00-23:00 IST",
-                         "min_gap_min": SCHED_MIN_GAP, "max_per_day": SCHED_MAX_PER_DAY, "trial_hours": trial_hours()}}
+            "settings": {"lead_min": SCHED_LEAD_MIN, "late_min": SCHED_LATE_MIN, "at_once_window": "11:00-23:00 IST",
+                         "min_gap_min": SCHED_MIN_GAP, "max_per_day": bt["max_per_day"], "trial_hours": trial_hours()}}
 
 
 
@@ -2753,12 +2805,14 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/schedule":
                 mode = body.get("mode")
                 if mode == "plan":
-                    return self.send_json(make_plan([p for p in body.get("platforms") or connected_platforms() if p in ("instagram", "youtube")]))
+                    return self.send_json(spread_plan([p for p in body.get("platforms") or connected_platforms() if p in ("instagram", "youtube")],
+                                                      [str(n) for n in body["clips"]] if isinstance(body.get("clips"), list) else None))
                 if mode == "recheck":              # read the 48 hour numbers again (a button of the page)
                     return self.send_json(schedule_run(str(body.get("id", "")), "insights", True))
-                if mode in ("save", "one", "all"):
-                    new = schedule_save(body)
-                    return self.send_json({"ok": True, "saved": [{"id": n["id"], "clip": n["clip"], "due_ist": n["due_ist"]} for n in new]})
+                if mode == "queue":
+                    res = schedule_queue(body)
+                    return self.send_json({"ok": True, "moved": res["moved"],
+                                           "saved": [{"id": n["id"], "clip": n["clip"], "due_ist": n["due_ist"]} for n in res["saved"]]})
                 raise ApiError("Unknown mode.")
             if path == "/api/schedule/cancel":
                 return self.send_json(schedule_cancel(str(body.get("id", ""))))
