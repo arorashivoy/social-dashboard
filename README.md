@@ -57,20 +57,21 @@ The **Schedule** tab has one button, **Schedule N ready clips**, and **Preview t
 Pressing Schedule only adds clips to the queue. A clip is ready when it has all 3 caption drafts and is not being prepared.
 The press is your approval. There is no second click. The dashboard then spreads the whole queue by itself:
 
-- **How many a day:** `per_day = ceil(queued reels / 7)`, from 1 up to the limit of the skill (3), so the queue is done in about a week.
+- **One week:** `slot_grid()` spreads the whole queue over 7 days. On each day it takes `ceil(reels left / days left)` slots, at most
+  `max_per_day` (3). So 5 reels are 1 a day, 12 reels are 2 a day, 21 reels are 3 a day. If the queue is more than 7 x 3 = 21 reels,
+  every day has 3 posts and the queue runs past the week (22 reels end on day 8). The Schedule tab shows this in the rule text.
 - **Which times:** the **best times of the skill `ig-plan`**, not fixed times in the code. The dashboard reads the fenced block
-  `best-times` in `~/.claude/skills/ig-plan/SKILL.md` (section "When to post") each time it plans. Today it holds
-  `slots: 19:30, 18:00, 21:00` in IST (early evening, the consumer-audience guidance of the skill; 19:30, 19:00 and 18:00 are the
-  times of its example plan). With 1 post a day it uses the first slot, with 2 the first 2, with 3 all 3. A slot is at least 90
-  minutes from the next one: the dashboard drops a listed slot that is closer than that to an earlier one. If the block is missing
-  or not valid (or the skill gives a time zone other than IST), the dashboard uses these same values and shows "default" as the
-  source in the Schedule tab. To change the post times, change the block in the skill. Nothing else.
+  `best-times` in `~/.claude/skills/ig-plan/SKILL.md` each time it plans. Today it holds `slots: 19:30, 12:00, 09:00`,
+  `max_per_day: 3`, `min_gap_minutes: 180` (IST; the Reels times of the skill `social`: 9 AM, 12 PM, 7-9 PM; 3 to 4 hours apart for
+  2 to 3 posts a day). With 1 post a day it uses 19:30, with 2 a day 12:00 and 19:30, with 3 all three. A listed slot closer than the
+  gap to an earlier one is dropped. If the block is missing or not valid (or the time zone is not IST), the dashboard uses these same
+  values and shows "default" as the source in the Schedule tab. To change the times, gap or limit, change the block in the skill.
 - **New clips re-spread the queue:** each press adds the ready clips and spreads **all** entries that are not posted yet (new and
   already queued) again, oldest first, round-robin by source stream. An entry that moves keeps its approval (the hash is made again
   for the new time; the file and the captions must be the same as approved). If queued entries moved, one Telegram message on the
   reel bot lists the new times.
 - **Not moved:** an entry that is due within 60 minutes or late (the outage recovery below handles it), one that is running or
-  `needs_review`, and one whose file changed after the approval. They keep their time and block the 90 minutes around it.
+  `needs_review`, and one whose file changed after the approval. They keep their time and block the gap around it.
 - **Preview the spread** shows the same list (new, moved, same) and saves nothing.
 - A press can be one clip (the button of a card) or all ready clips (the tab). The queue is all or nothing: if a reminder line cannot
   be added, the lines already added are removed and nothing is saved.
@@ -79,7 +80,7 @@ Publishing then runs only from the reminder lines through `post-scheduled`, so i
 - Queue: `data/state.json`, key `queue`. Statuses: scheduled, running, done, failed, cancelled, missed, needs_review.
 - Time zone: IST. The job starts 10 minutes before the slot. A post that is up to 120 minutes late goes out at once.
   A post that is more than 120 minutes late is recovered (next section). Nothing is dropped as "missed" any more.
-- Slots: see above (best times of the skill `ig-plan`, gap at least 90 minutes). The 11:00-23:00 IST window is only for a late post that goes out at once (next section).
+- Slots: see above (best times of the skill `ig-plan`, gap from the skill, 180 minutes). The 11:00-23:00 IST window is only for a late post that goes out at once (next section).
 - Each entry has one `cmd:` line in `~/.config/reminders/reminders.txt` that runs `~/bin/post-scheduled <id>`.
   The script waits for DNS, starts the dashboard if it is off, and calls `POST /api/schedule/run` on loopback. It is safe to run twice.
 - Approval hash: file, cover, captions, time and platforms. If one changes, the entry goes to needs_review and nothing posts.
@@ -100,10 +101,10 @@ while the Pi was off runs after boot, however old it is (a plain reminder of 5 d
 For a post line, `post-scheduled` starts the dashboard and calls `/api/schedule/run`. The dashboard also checks at its own start
 and every 5 minutes. For each scheduled entry that is more than 120 minutes late (`sched_recover`), oldest first:
 
-- **At once**, if now is inside the daily window (11:00-23:00 IST) and the last post is at least 90 minutes ago.
+- **At once**, if now is inside the daily window (11:00-23:00 IST) and the last post is at least the gap ago.
   The last post counts every entry that was done, running, or interrupted after a send. At most one entry goes at once.
-- **Otherwise it moves** to the next free slot of the best times of the skill `ig-plan` (`per_day = ceil(pending/7)`), at least 15 minutes ahead
-  and at least 90 minutes after the previous post.
+- **Otherwise it moves** to the next free slot of the best times of the skill `ig-plan` (spread over a week), at least 15 minutes ahead
+  and at least the gap after the previous post.
 - **Later posts shift** later when they would break the gap. A later post that already holds the gap keeps its slot.
   The order of the posts stays the same. The approval hash is made again for the new time, but only if the file and captions
   are the same as approved; if not, the entry becomes needs_review and nothing posts.

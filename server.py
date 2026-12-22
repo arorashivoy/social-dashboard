@@ -1342,8 +1342,8 @@ IST = timezone(timedelta(hours=5, minutes=30))
 SCHED_LEAD_MIN = 10                 # the reminder starts the job this long before the slot
 SCHED_LATE_MIN = 120                # later than this after the slot: missed, never posted
 SCHED_WINDOW = (11 * 60, 23 * 60)   # a late post may go out at once only inside this window (IST); the slots come from best_times()
-SCHED_MIN_GAP = 90                  # minutes between two posts
 SCHED_MAX_PER_DAY = 4
+SCHED_WEEK_DAYS = 7                 # the queue should be done in this many days
 SCHED_MIN_AHEAD = SCHED_LEAD_MIN + 5   # a slot is at least this many minutes from now (the reminder needs time)
 TRIAL_HOURS = 48                       # the default delay of the trial check
 TRIAL_CHOICES = (24, 48)
@@ -1535,7 +1535,7 @@ def approval_hash(path, caps, due, platforms):
 
 
 BEST_TIMES_FILE = Path(os.environ.get("SOCIAL_BEST_TIMES", str(SKILLS / "ig-plan" / "SKILL.md")))
-BEST_DEFAULT = ([19 * 60 + 30, 18 * 60, 21 * 60], 3)   # used only if the skill has no valid best-times block
+BEST_DEFAULT = ([19 * 60 + 30, 12 * 60, 9 * 60], 3, 180)   # slots, most a day, gap in minutes: used only if the skill has no valid best-times block
 SCHED_FREEZE_MIN = 60       # an entry that is due within this time (or late) is not moved when the queue is spread again
 
 
@@ -1543,7 +1543,8 @@ def best_times():
     """The post times of a day (minutes since midnight, IST), the most preferred first, and the most posts in a day.
     They come from the fenced block `best-times` in the skill ig-plan (section "When to post"), read on each call.
     If the block is missing or not valid, the defaults above are used and `source` says so."""
-    slots, per_day, source = list(BEST_DEFAULT[0]), BEST_DEFAULT[1], "default (no valid best-times block in the skill ig-plan)"
+    slots, per_day, gap = list(BEST_DEFAULT[0]), BEST_DEFAULT[1], BEST_DEFAULT[2]
+    source = "default (no valid best-times block in the skill ig-plan)"
     try:
         text = BEST_TIMES_FILE.read_text()
     except OSError:
@@ -1555,12 +1556,17 @@ def best_times():
             if ":" in line and not line.strip().startswith("#"):
                 k, v = line.split(":", 1)
                 kv[k.strip().lower()] = v.strip()
+        try:
+            gap_kv = int(kv.get("min_gap_minutes", gap))
+            gap = gap_kv if 30 <= gap_kv <= 1440 else gap
+        except ValueError:
+            pass
         got = []
         for tok in re.split(r"[,\s]+", kv.get("slots", "")):
             mm = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", tok)
             if mm:
                 minute = int(mm.group(1)) * 60 + int(mm.group(2))
-                if minute not in got and all(abs(minute - g) >= SCHED_MIN_GAP for g in got):   # the gap holds; the first one wins
+                if minute not in got and all(abs(minute - g) >= gap for g in got):   # the gap holds; the first one wins
                     got.append(minute)
         tz = kv.get("timezone", "Asia/Kolkata")
         if got and tz in ("Asia/Kolkata", "IST"):
@@ -1572,30 +1578,45 @@ def best_times():
         elif got:
             source = f"default (the skill gives the time zone {tz}; the dashboard works in IST)"
     per_day = max(1, min(per_day, len(slots), SCHED_MAX_PER_DAY))
-    return {"slots": slots, "max_per_day": per_day, "source": source,
+    return {"slots": slots, "max_per_day": per_day, "gap": gap, "source": source,
             "text": ", ".join(f"{x // 60:02d}:{x % 60:02d}" for x in slots)}
 
 
+def min_gap():
+    """The least number of minutes between two posts (the skill ig-plan, block best-times, key min_gap_minutes)."""
+    return best_times()["gap"]
+
+
 def per_day_for(n):
-    """How many posts a day for n queued reels: the queue should be done in about a week (1 to the limit of the skill)."""
-    return min(max(math.ceil(n / 7), 1), best_times()["max_per_day"]) if n else 0
+    """The most posts of one day when n reels are queued: the queue is done in SCHED_WEEK_DAYS days (1 to the limit of the skill)."""
+    return min(max(math.ceil(n / SCHED_WEEK_DAYS), 1), best_times()["max_per_day"]) if n else 0
 
 
-def slot_grid(per_day, first_ts, count, held):
-    """The next `count` free slots from first_ts. Each day uses the first `per_day` times of the best-times list
-    (most preferred first), in clock order. A slot is free if no held time is closer than SCHED_MIN_GAP minutes."""
-    minutes = sorted(best_times()["slots"][:max(1, min(per_day, best_times()["max_per_day"]))])
+def slot_grid(count, first_ts, held, total=None):
+    """The next `count` free slots from first_ts, in time order.
+    The queue (`total` reels, default `count`) is spread over SCHED_WEEK_DAYS days: on each day the dashboard takes
+    ceil(reels left / days left) slots, but not more than max_per_day. If the queue is too big for that (more than
+    7 x max_per_day), every day has max_per_day and the queue runs past the week.
+    A day uses its free best times in the order of the skill (most preferred first). A slot is free if it is not in the past
+    and no other post is closer than min_gap() minutes."""
+    bt = best_times()
+    gap, maxpd, total = bt["gap"] * 60, bt["max_per_day"], total or count
     out, today = [], datetime.fromtimestamp(first_ts, IST).date()
     for d in range(120):
-        day = today + timedelta(days=d)
-        base = datetime(day.year, day.month, day.day, tzinfo=IST)
-        for minute in minutes:
+        left = count - len(out)
+        quota = min(maxpd, math.ceil(left / max(1, SCHED_WEEK_DAYS - d))) if d < SCHED_WEEK_DAYS else maxpd
+        if total > count:                 # a call for one slot of a bigger queue (recovery): the pace is that of the whole queue
+            quota = min(maxpd, math.ceil(total / SCHED_WEEK_DAYS)) if d < SCHED_WEEK_DAYS else maxpd
+        dt = today + timedelta(days=d)
+        base = datetime(dt.year, dt.month, dt.day, tzinfo=IST)
+        day = []
+        for minute in bt["slots"]:
             ts = (base + timedelta(minutes=minute)).timestamp()
-            if ts < first_ts or any(abs(ts - h) < SCHED_MIN_GAP * 60 for h in list(held) + out):
-                continue
-            out.append(ts)
-            if len(out) == count:
-                return out
+            if len(day) < quota and ts >= first_ts and not any(abs(ts - h) < gap for h in list(held) + out + day):
+                day.append(ts)
+        out += sorted(day)
+        if len(out) >= count:
+            return out[:count]
     return out
 
 
@@ -1625,7 +1646,7 @@ def not_ready_reason(name):
 def spread_plan(platforms, only=None):
     """How the queue looks when it is spread now. Nothing is saved here.
     It has the entries that are scheduled and not near their time (they can move) and the ready clips that wait (new).
-    All of them share the slots of best_times(), `per_day_for(n)` a day, oldest first. An entry that is due within
+    All of them share the slots of best_times(), spread over one week by slot_grid(), oldest first. An entry that is due within
     SCHED_FREEZE_MIN minutes, late, running, sent, or changed since the approval keeps its time and only blocks it.
     `only` is a list of clip names: only these waiting clips join (the button of a clip card)."""
     t = now()
@@ -1657,7 +1678,7 @@ def spread_plan(platforms, only=None):
     last = last_post_time()
     if last:
         held.append(last)
-    slots = slot_grid(per_day, t + SCHED_MIN_AHEAD * 60, n, held) if n else []
+    slots = slot_grid(n, t + SCHED_MIN_AHEAD * 60, held) if n else []
     if len(slots) < n:
         raise ApiError("There are not enough free slots in the next 120 days.")
     items = []
@@ -1675,10 +1696,18 @@ def spread_plan(platforms, only=None):
         items.append(item)
     bt = best_times()
     new_n = len([i for i in items if i["kind"] == "new"])
+    first_day = datetime.fromtimestamp(t + SCHED_MIN_AHEAD * 60, IST).date()
+    days = (datetime.fromtimestamp(max(i["due"] for i in items), IST).date() - first_day).days + 1 if items else 0
+    over = n > SCHED_WEEK_DAYS * bt["max_per_day"]
     return {"items": items, "skipped": skipped, "waiting": new_n, "total": n, "per_day": per_day, "platforms": platforms,
             "moved": len([i for i in items if i["kind"] == "moved"]),
-            "rule": (f"{n} in the queue after this press ({new_n} new), {per_day} a day, at {bt['text']} IST "
-                     f"(best times from the {bt['source']}), gap at least {SCHED_MIN_GAP} min") if n else "No clip waits."}
+            "days": days, "over_week": over,
+            "rule": (f"{n} in the queue after this press ({new_n} new), up to {per_day} a day, over {days} "
+                     f"{'day' if days == 1 else 'days'}, at {bt['text']} IST (best times from the {bt['source']}), "
+                     f"gap at least {bt['gap']} min"
+                     + (f". This is more than {SCHED_WEEK_DAYS} x {bt['max_per_day']} = {SCHED_WEEK_DAYS * bt['max_per_day']} reels, "
+                        f"so the queue runs {days - SCHED_WEEK_DAYS} days past the week (the skill allows {bt['max_per_day']} a day)" if over else "")
+                     ) if n else "No clip waits."}
 
 
 def new_item(path, caps, due, platforms, privacy, approval):
@@ -1870,20 +1899,19 @@ def sched_recover():
             future = sorted([q for q in queue if q["status"] == "scheduled" and q not in late and q["id"] not in {x["id"] for x in late}
                              and q["due"] >= t - SCHED_LATE_MIN * 60], key=lambda q: q["due"])
             order = late + future
-            per_day = per_day_for(len(order)) or 1
             cursor = last_post_time()
             late_ids = {q["id"] for q in late}
             plan = []
             for it in order:
-                earliest = max(t + SCHED_MIN_AHEAD * 60, cursor + SCHED_MIN_GAP * 60)
-                if it["id"] in late_ids and in_window(t) and t - cursor >= SCHED_MIN_GAP * 60 and (INBOX / it["clip"]).is_file():
+                earliest = max(t + SCHED_MIN_AHEAD * 60, cursor + min_gap() * 60)
+                if it["id"] in late_ids and in_window(t) and t - cursor >= min_gap() * 60 and (INBOX / it["clip"]).is_file():
                     plan.append((it, "now", int(t)))
                     cursor = t
                     continue
-                if it["id"] not in late_ids and it["due"] >= cursor + SCHED_MIN_GAP * 60:
+                if it["id"] not in late_ids and it["due"] >= cursor + min_gap() * 60:
                     cursor = it["due"]                  # a later post that already holds the gap keeps its slot
                     continue
-                slot = slot_grid(per_day, earliest, 1, [])
+                slot = slot_grid(1, earliest, [], total=len(order))
                 new = int(slot[0]) if slot else int(earliest)
                 plan.append((it, "move", new))
                 cursor = new
@@ -2300,7 +2328,7 @@ def sched_info():
             "now_ist": ist_text(now()), "ready": ready,
             "bot_ready": bool(bot_config()), "platforms": connected_platforms(),
             "settings": {"lead_min": SCHED_LEAD_MIN, "late_min": SCHED_LATE_MIN, "at_once_window": "11:00-23:00 IST",
-                         "min_gap_min": SCHED_MIN_GAP, "max_per_day": bt["max_per_day"], "trial_hours": trial_hours()}}
+                         "min_gap_min": bt["gap"], "max_per_day": bt["max_per_day"], "trial_hours": trial_hours()}}
 
 
 
