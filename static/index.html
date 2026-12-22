@@ -527,7 +527,8 @@ async function loadClips() {
   try {
     await loadSchedSummary();
     const data = await api('/api/clips');
-    box.replaceChildren(...(data.clips.length ? data.clips.map(clipCard) : [h('div', { class: 'empty' },
+    const shown = data.clips.filter(c => !(c.scheduled && ['scheduled', 'running'].includes(c.scheduled.status)));   // a queued clip is in the Schedule tab
+    box.replaceChildren(...(shown.length ? shown.map(clipCard) : [h('div', { class: 'empty' },
       h('p', { style: 'margin:auto' }, 'The inbox is empty. Copy a vertical clip (MP4 or MOV) to ', h('code', {}, status.clips_dir), ', then select Refresh.'))]));
   } catch (e) { box.replaceChildren(h('p', { class: 'log err' }, e.message)); }
 }

@@ -72,6 +72,8 @@ The press is your approval. There is no second click. The dashboard then spreads
   reel bot lists the new times.
 - **Not moved:** an entry that is due within 60 minutes or late (the outage recovery below handles it), one that is running or
   `needs_review`, and one whose file changed after the approval. They keep their time and block the gap around it.
+- **Telegram on every press:** one message on the reel bot, "SCHEDULED N reels", lists each new clip with its slot (and, if old entries moved, the second message with the new times).
+- **Clips tab:** a clip that is scheduled or running is hidden there. It shows in the Schedule tab. A `needs_review` clip stays in the Clips tab.
 - **Preview the spread** shows the same list (new, moved, same) and saves nothing.
 - A press can be one clip (the button of a card) or all ready clips (the tab). The queue is all or nothing: if a reminder line cannot
   be added, the lines already added are removed and nothing is saved.

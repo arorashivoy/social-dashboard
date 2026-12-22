@@ -1777,6 +1777,10 @@ def schedule_queue(body):
         threading.Thread(target=sched_notify, args=(
             f"{len(new_items)} new {'reel' if len(new_items) == 1 else 'reels'} joined the queue, so the queue was spread again. "
             "New times: " + "; ".join(f"{m['clip']}: {m['old_due_ist']} to {m['due_ist']} IST" for m in moved) + ".",), daemon=True).start()
+    threading.Thread(target=sched_notify, args=(
+        f"SCHEDULED {len(new_items)} {'reel' if len(new_items) == 1 else 'reels'} (the queue holds {plan['total']}). "
+        + "; ".join(f"{n['clip']}: {n['due_ist']} IST" for n in sorted(new_items, key=lambda x: x["due"]))[:3000]
+        + ". Each one uploads about 10 minutes before its time, as 3 trial Reels.",), daemon=True).start()
     return {"saved": new_items, "moved": [{"clip": m["clip"], "from": m["old_due_ist"], "to": m["due_ist"]} for m in moved]}
 
 
